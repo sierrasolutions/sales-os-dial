@@ -1,6 +1,7 @@
 /**
  * Teams ACS Call Automation — port of store adapters/teams_acs.py.
- * Dry by default. Live CreateCall only when ACS_LIVE + CONFIRM_LIVE_DIAL + env.
+ * Dry by default. Live CreateCall/AddParticipant only when
+ * ACS_LIVE + CONFIRM_LIVE_DIAL + allowlist + server callback URI.
  * Twilio is out of scope.
  */
 
@@ -15,8 +16,10 @@ import {
   confirmLiveDial,
   connectionString,
   isAcsLive,
+  liveExecuteAllowed,
   missingLiveEnvNames,
   raObjectId,
+  sanitizeCallbackUri,
   spikeAllowlist,
   tenantId,
   workNumber,
@@ -28,6 +31,7 @@ export type PlaceCallResult = {
   call_id?: string | null;
   call_sid?: string | null;
   to?: string | null;
+  /** Live responses may include staff identifiers; dry responses omit PII. */
   from_number?: string | null;
   anthony_upn?: string | null;
   ra_object_id?: string | null;
@@ -148,17 +152,23 @@ export async function bridgeAnthony(
   opts?: { anthony_upn?: string },
 ): Promise<Record<string, unknown>> {
   const upn = (opts?.anthony_upn || anthonyUpn()).trim();
-  if (!isAcsLive()) {
+
+  // Refuse paid AddParticipant unless both live gates are on.
+  if (!liveExecuteAllowed()) {
     return {
       ok: true,
       dry_run: true,
       action: "bridge_anthony",
       call_id: callId,
-      anthony_upn: upn || null,
       provider: "teams_acs",
-      detail: { note: "dry — no AddParticipant HTTP" },
+      detail: {
+        note: "dry — no AddParticipant HTTP",
+        acs_live: isAcsLive(),
+        confirm_live_dial: confirmLiveDial(),
+      },
     };
   }
+
   if (!upn) {
     return {
       ok: false,
@@ -198,12 +208,11 @@ export async function bridgeAnthony(
       dry_run: false,
       action: "bridge_anthony",
       call_id: callId,
-      anthony_upn: upn,
-      anthony_object_id: oid,
       provider: "teams_acs",
       detail: {
         invitation_id: result.invitationId ?? null,
         operation_context: result.operationContext ?? null,
+        bridged: true,
       },
     };
   } catch (exc) {
@@ -213,7 +222,6 @@ export async function bridgeAnthony(
       dry_run: false,
       action: "bridge_anthony",
       call_id: callId,
-      anthony_upn: upn,
       error: "bridge_failed",
       detail: {
         message: String(err.message ?? err).slice(0, 500),
@@ -231,7 +239,7 @@ export async function handleAcsEvents(
   let events = normalizeAcsEvents(payload);
   if (!events.length) events = [{}];
 
-  const live = isAcsLive();
+  const live = liveExecuteAllowed();
   const actions: Record<string, unknown>[] = [];
   let primary: Record<string, unknown> | null = null;
 
@@ -244,6 +252,7 @@ export async function handleAcsEvents(
       event_type: eventType || null,
       call_id: callId,
     };
+    // Paid bridge only when ACS_LIVE + CONFIRM_LIVE_DIAL and execute requested.
     if (execute && live && action === "bridge_anthony" && callId) {
       entry.bridge_result = await bridgeAnthony(callId);
     }
@@ -278,6 +287,7 @@ export async function placeCall(
   opts?: {
     lead_id?: string;
     session_id?: string;
+    /** Ignored for live — server callback URI only (no open redirect). */
     callback_uri?: string;
   },
 ): Promise<PlaceCallResult> {
@@ -299,6 +309,7 @@ export async function placeCall(
     };
   }
 
+  // Dry path — no staff PII in responses.
   if (!live) {
     const cid = fakeCallId();
     return {
@@ -307,17 +318,14 @@ export async function placeCall(
       call_id: cid,
       call_sid: cid,
       to: toE164,
-      from_number: workNumber() || null,
-      anthony_upn: anthonyUpn() || null,
-      ra_object_id: raObjectId() || null,
       provider: "teams_acs",
       placement_mode: "hardwired_server",
       detail: {
         ...baseDetail,
         note:
-          "dry — no ACS/Graph HTTP; fake hangup for continuous queue; Twilio out of scope",
-        would_callback_uri: opts?.callback_uri || callbackUri() || null,
-        would_bridge: "AddParticipant(ANTHONY_TEAMS_UPN) after CallConnected",
+          "dry — no ACS/Graph HTTP; fake call id only; staff identifiers omitted",
+        would_bridge: "AddParticipant after CallConnected when live gates on",
+        callback_uri_configured: Boolean(callbackUri()),
       },
     };
   }
@@ -327,9 +335,6 @@ export async function placeCall(
       ok: false,
       dry_run: false,
       to: toE164,
-      from_number: workNumber() || null,
-      anthony_upn: anthonyUpn() || null,
-      ra_object_id: raObjectId() || null,
       provider: "teams_acs",
       placement_mode: "hardwired_server",
       error: "confirm_live_dial_required",
@@ -341,20 +346,12 @@ export async function placeCall(
     };
   }
 
-  const missing = missingLiveEnvNames().filter((name) => {
-    if (name === "ACS_CALLBACK_URI or PUBLIC_BASE_URL") {
-      return !(opts?.callback_uri || callbackUri());
-    }
-    return true;
-  });
+  const missing = missingLiveEnvNames();
   if (missing.length) {
     return {
       ok: false,
       dry_run: false,
       to: toE164,
-      from_number: workNumber() || null,
-      anthony_upn: anthonyUpn() || null,
-      ra_object_id: raObjectId() || null,
       provider: "teams_acs",
       placement_mode: "hardwired_server",
       error: "missing_env",
@@ -372,9 +369,6 @@ export async function placeCall(
       ok: false,
       dry_run: false,
       to: toE164,
-      from_number: workNumber(),
-      anthony_upn: anthonyUpn(),
-      ra_object_id: raObjectId(),
       provider: "teams_acs",
       placement_mode: "hardwired_server",
       error: "not_allowlisted",
@@ -386,7 +380,24 @@ export async function placeCall(
     };
   }
 
-  const cb = (opts?.callback_uri || callbackUri()).trim();
+  // Server-controlled callback only — ignore client-supplied callback_uri (open redirect).
+  const cb = sanitizeCallbackUri(callbackUri());
+  if (!cb) {
+    return {
+      ok: false,
+      dry_run: false,
+      to: toE164,
+      provider: "teams_acs",
+      placement_mode: "hardwired_server",
+      error: "invalid_callback_uri",
+      detail: {
+        message:
+          "ACS_CALLBACK_URI / PUBLIC_BASE_URL must be https under /acs/ on the configured host",
+        ...baseDetail,
+      },
+    };
+  }
+
   try {
     const { CallAutomationClient } = await import(
       "@azure/communication-call-automation"
@@ -413,14 +424,11 @@ export async function placeCall(
       call_id: cid,
       call_sid: cid,
       to: toE164,
-      from_number: workNumber(),
-      anthony_upn: anthonyUpn(),
-      ra_object_id: raObjectId(),
       provider: "teams_acs",
       placement_mode: "hardwired_server",
       detail: {
         ...baseDetail,
-        callback_uri: cb,
+        callback_host: new URL(cb).host,
         sdk: "@azure/communication-call-automation",
         note: "live CreateCall accepted — wait for /acs/events",
       },
@@ -431,9 +439,6 @@ export async function placeCall(
       ok: false,
       dry_run: false,
       to: toE164,
-      from_number: workNumber(),
-      anthony_upn: anthonyUpn(),
-      ra_object_id: raObjectId(),
       provider: "teams_acs",
       placement_mode: "hardwired_server",
       error: "create_call_failed",
@@ -441,7 +446,6 @@ export async function placeCall(
         message: String(err.message ?? err).slice(0, 500),
         exc_type: err.name ?? "Error",
         ...baseDetail,
-        callback_uri: cb,
       },
     };
   }

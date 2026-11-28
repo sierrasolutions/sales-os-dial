@@ -1,41 +1,52 @@
 import { NextResponse } from "next/server";
-import { checkCallbackSecret } from "@/lib/auth";
+import {
+  checkCallbackSecret,
+  eventGridValidationResponse,
+} from "@/lib/auth";
 import { handleAcsEvents } from "@/lib/teams-acs";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
 /**
- * ACS Call Automation CloudEvents callback.
- * Must return 200 quickly. Azure POSTs with no Cursor sign-in — app must be public.
- * Optional ACS_CALLBACK_SECRET via header / bearer / ?token=.
+ * ACS Call Automation CloudEvents callback (header-authenticated).
+ * Azure POSTs with no Cursor sign-in — app must be public.
+ * Requires ACS_CALLBACK_SECRET via X-ACS-Callback-Secret or Bearer
+ * (never query string). Event Grid subscription validation is allowed
+ * as an alternate handshake with no paid side effects.
+ *
+ * For ACS CreateCall (no custom headers), use POST /acs/cb/[token] instead.
  */
+async function parseBody(req: Request): Promise<unknown> {
+  const text = await req.text();
+  if (!text) return null;
+  return JSON.parse(text);
+}
+
 export async function POST(req: Request) {
+  let payload: unknown = null;
+  try {
+    payload = await parseBody(req);
+  } catch {
+    return NextResponse.json(
+      { ok: false, error: "invalid_json", provider: "teams_acs" },
+      { status: 400 },
+    );
+  }
+
+  const eg = eventGridValidationResponse(payload);
+  if (eg) {
+    return NextResponse.json(eg, { status: 200 });
+  }
+
   const auth = checkCallbackSecret(req);
-  if (auth.required && !auth.ok) {
+  if (!auth.ok) {
     return NextResponse.json(
       { ok: false, error: auth.reason },
       { status: 401 },
     );
   }
 
-  let payload: unknown = null;
-  try {
-    const text = await req.text();
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    // Still 200 with ignore so ACS does not retry-storm on bad JSON noise
-    return NextResponse.json({
-      ok: true,
-      action: "ignore",
-      error: "invalid_json",
-      provider: "teams_acs",
-      dry_run: true,
-    });
-  }
-
-  // Respond path: process async work inline but keep handler thin.
-  // execute=true enables bridge when ACS_LIVE (still dry-safe when unset).
   const body = await handleAcsEvents(payload, { execute: true });
   return NextResponse.json(body, { status: 200 });
 }
@@ -45,6 +56,7 @@ export async function GET() {
     ok: true,
     route: "/acs/events",
     method: "POST",
-    note: "ACS CloudEvents webhook — POST only",
+    auth: "X-ACS-Callback-Secret or Authorization Bearer required",
+    note: "ACS CloudEvents webhook — POST only; no query-string secrets",
   });
 }

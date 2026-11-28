@@ -28,6 +28,11 @@ export function confirmLiveDial(): boolean {
   return envTruthy("CONFIRM_LIVE_DIAL");
 }
 
+/** Live paid ACS only when both gates are on. */
+export function liveExecuteAllowed(): boolean {
+  return isAcsLive() && confirmLiveDial();
+}
+
 export function connectionString(): string {
   return (process.env.ACS_CONNECTION_STRING ?? "").trim();
 }
@@ -36,11 +41,83 @@ export function endpoint(): string {
   return (process.env.ACS_ENDPOINT ?? "").trim().replace(/\/$/, "");
 }
 
+export function callbackSecret(): string {
+  return (process.env.ACS_CALLBACK_SECRET ?? "").trim();
+}
+
+export function publicBaseUrl(): string {
+  return (process.env.PUBLIC_BASE_URL ?? "").trim().replace(/\/$/, "");
+}
+
+/**
+ * Server-controlled callback URI only (never from request body).
+ * When ACS_CALLBACK_SECRET is set, use path token (not query) so ACS can POST.
+ */
 export function callbackUri(): string {
   const explicit = (process.env.ACS_CALLBACK_URI ?? "").trim();
-  if (explicit) return explicit;
-  const base = (process.env.PUBLIC_BASE_URL ?? "").trim().replace(/\/$/, "");
-  return base ? `${base}/acs/events` : "";
+  const secret = callbackSecret();
+  const base = publicBaseUrl();
+
+  if (explicit) {
+    // Strip any legacy ?token= from configured URI — secrets must not be in query.
+    try {
+      const u = new URL(explicit);
+      u.searchParams.delete("token");
+      const qs = u.searchParams.toString();
+      u.search = qs ? `?${qs}` : "";
+      return sanitizeCallbackUri(u.toString().replace(/\/$/, "")) ?? "";
+    } catch {
+      return "";
+    }
+  }
+
+  if (!base) return "";
+  if (secret) {
+    return `${base}/acs/cb/${encodeURIComponent(secret)}`;
+  }
+  return `${base}/acs/events`;
+}
+
+/**
+ * Only https URLs whose host matches PUBLIC_BASE_URL or ACS_CALLBACK_URI host.
+ * Rejects open redirects / arbitrary callback targets.
+ */
+export function sanitizeCallbackUri(candidate: string): string | null {
+  const raw = (candidate ?? "").trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  // Never allow secrets in query
+  if (url.searchParams.has("token")) {
+    url.searchParams.delete("token");
+  }
+  const allowedHosts = new Set<string>();
+  const base = publicBaseUrl();
+  if (base) {
+    try {
+      allowedHosts.add(new URL(base).host.toLowerCase());
+    } catch {
+      /* ignore */
+    }
+  }
+  const explicit = (process.env.ACS_CALLBACK_URI ?? "").trim();
+  if (explicit) {
+    try {
+      allowedHosts.add(new URL(explicit).host.toLowerCase());
+    } catch {
+      /* ignore */
+    }
+  }
+  if (!allowedHosts.size) return null;
+  if (!allowedHosts.has(url.host.toLowerCase())) return null;
+  // Path must stay under /acs/
+  if (!url.pathname.startsWith("/acs/")) return null;
+  return url.toString().replace(/\/$/, "");
 }
 
 export function raObjectId(): string {
@@ -78,10 +155,6 @@ export function clientSecret(): string {
   return (process.env.AZURE_CLIENT_SECRET ?? "").trim();
 }
 
-export function callbackSecret(): string {
-  return (process.env.ACS_CALLBACK_SECRET ?? "").trim();
-}
-
 export function spikeAllowlist(): Set<string> {
   const raw = (process.env.SPIKE_ALLOWLIST ?? "").trim();
   if (!raw) return new Set([DEFAULT_TEST_DEST]);
@@ -113,6 +186,7 @@ export function missingLiveEnvNames(): string[] {
   const missing: string[] = [];
   if (!connectionString()) missing.push("ACS_CONNECTION_STRING");
   if (!callbackUri()) missing.push("ACS_CALLBACK_URI or PUBLIC_BASE_URL");
+  if (!callbackSecret()) missing.push("ACS_CALLBACK_SECRET");
   if (!raObjectId()) missing.push("TEAMS_RA_OBJECT_ID");
   if (!workNumber()) missing.push("TEAMS_WORK_NUMBER");
   if (!anthonyUpn()) missing.push("ANTHONY_TEAMS_UPN");

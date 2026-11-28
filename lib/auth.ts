@@ -8,21 +8,7 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ba, bb);
 }
 
-/**
- * Optional shared-secret gate for ACS / tools routes.
- * Accepts Authorization: Bearer <secret>, X-ACS-Callback-Secret, or ?token=.
- * When ACS_CALLBACK_SECRET is unset, returns { required: false, ok: true }.
- */
-export function checkCallbackSecret(req: Request): {
-  required: boolean;
-  ok: boolean;
-  reason?: string;
-} {
-  const expected = callbackSecret();
-  if (!expected) {
-    return { required: false, ok: true };
-  }
-
+function providedHeaderSecret(req: Request): string {
   const header =
     req.headers.get("x-acs-callback-secret") ??
     req.headers.get("x-callback-secret") ??
@@ -31,10 +17,29 @@ export function checkCallbackSecret(req: Request): {
   const bearer = auth.toLowerCase().startsWith("bearer ")
     ? auth.slice(7).trim()
     : "";
-  const url = new URL(req.url);
-  const token = url.searchParams.get("token") ?? "";
+  return header || bearer;
+}
 
-  const provided = header || bearer || token;
+/**
+ * Require ACS_CALLBACK_SECRET via header only (never query string).
+ * Accepts X-ACS-Callback-Secret, X-Callback-Secret, or Authorization: Bearer.
+ * Rejects when the secret is unset or the header does not match.
+ */
+export function checkCallbackSecret(req: Request): {
+  required: boolean;
+  ok: boolean;
+  reason?: string;
+} {
+  const expected = callbackSecret();
+  if (!expected) {
+    return {
+      required: true,
+      ok: false,
+      reason: "acs_callback_secret_required",
+    };
+  }
+
+  const provided = providedHeaderSecret(req);
   if (!provided) {
     return {
       required: true,
@@ -52,18 +57,64 @@ export function checkCallbackSecret(req: Request): {
   return { required: true, ok: true };
 }
 
-/** place_call always requires secret when configured; refuses live without it. */
-export function requireToolSecret(req: Request, { live }: { live: boolean }) {
-  const check = checkCallbackSecret(req);
-  if (check.required && !check.ok) {
-    return check;
-  }
-  if (live && !check.required) {
+/** Path-segment token for ACS CreateCall callbacks (no query string). */
+export function checkPathToken(token: string | undefined): {
+  required: boolean;
+  ok: boolean;
+  reason?: string;
+} {
+  const expected = callbackSecret();
+  if (!expected) {
     return {
       required: true,
       ok: false,
-      reason: "acs_callback_secret_required_for_live",
+      reason: "acs_callback_secret_required",
     };
   }
-  return check;
+  const provided = (token ?? "").trim();
+  if (!provided) {
+    return {
+      required: true,
+      ok: false,
+      reason: "missing_callback_secret",
+    };
+  }
+  if (!safeEqual(provided, expected)) {
+    return {
+      required: true,
+      ok: false,
+      reason: "invalid_callback_secret",
+    };
+  }
+  return { required: true, ok: true };
+}
+
+/** place_call always requires the callback secret (dry and live). */
+export function requireToolSecret(req: Request) {
+  return checkCallbackSecret(req);
+}
+
+/** Event Grid subscription validation handshake (no paid API side effects). */
+export function eventGridValidationResponse(
+  payload: unknown,
+): { validationResponse: string } | null {
+  const items = Array.isArray(payload) ? payload : payload ? [payload] : [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const ev = item as Record<string, unknown>;
+    const type = String(ev.eventType ?? ev.type ?? "");
+    if (
+      type === "Microsoft.EventGrid.SubscriptionValidationEvent" ||
+      type.endsWith("SubscriptionValidationEvent")
+    ) {
+      const data = ev.data;
+      if (data && typeof data === "object" && !Array.isArray(data)) {
+        const code = (data as Record<string, unknown>).validationCode;
+        if (typeof code === "string" && code.trim()) {
+          return { validationResponse: code.trim() };
+        }
+      }
+    }
+  }
+  return null;
 }

@@ -8,12 +8,13 @@ export const runtime = "nodejs";
 
 /**
  * Gated place_call for orchestrator / Grokbot.
- * Live CreateCall requires ACS_LIVE + CONFIRM_LIVE_DIAL + ACS_CALLBACK_SECRET
- * + allowlisted To. Dry by default (fake ACSdry… ids).
+ * Always requires ACS_CALLBACK_SECRET (header / Bearer).
+ * Live CreateCall also needs ACS_LIVE + CONFIRM_LIVE_DIAL + allowlisted To.
+ * Dry by default (fake ACSdry… ids; no staff PII in response).
  */
 export async function POST(req: Request) {
   const live = isAcsLive();
-  const auth = requireToolSecret(req, { live });
+  const auth = requireToolSecret(req);
   if (!auth.ok) {
     return NextResponse.json(
       { ok: false, error: auth.reason, dry_run: !live },
@@ -25,7 +26,6 @@ export async function POST(req: Request) {
     to?: string;
     lead_id?: string;
     session_id?: string;
-    callback_uri?: string;
   } = {};
   try {
     body = (await req.json()) as typeof body;
@@ -36,10 +36,10 @@ export async function POST(req: Request) {
     );
   }
 
+  // Client callback_uri intentionally ignored (no open redirect).
   const result = await placeCall(body.to ?? "", {
     lead_id: body.lead_id,
     session_id: body.session_id,
-    callback_uri: body.callback_uri,
   });
 
   const status = result.ok ? 200 : result.error === "missing_to" ? 400 : 422;
