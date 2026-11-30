@@ -30,6 +30,7 @@ import {
   tenantId,
   workNumber,
 } from "./env";
+import { sendPreDialContext, type PreDialResult } from "./pre-dial";
 
 export type PlaceCallResult = {
   ok: boolean;
@@ -45,6 +46,9 @@ export type PlaceCallResult = {
   placement_mode: string;
   error?: string | null;
   detail: Record<string, unknown>;
+  /** Fono / Teams pre-dial context (dry by default; TEAMS_BOT_LIVE gated). */
+  pre_dial?: PreDialResult | null;
+  session?: Record<string, string | boolean | null> | null;
 };
 
 export function fakeCallId(): string {
@@ -264,34 +268,49 @@ export async function handleAcsEvents(
     if (action === "bridge_anthony" && callId) {
       markCallConnected(callId);
       entry.session = sessionPublicFields(callId);
-      // Dry CRM disposition stub (host owns real Dataverse writes).
+      const s = entry.session as Record<string, string | boolean | null> | null;
+      // Dry CRM disposition stub — lead identity from session registry.
       entry.crm_disposition = {
         ok: true,
         dry_run: true,
         disposition: "connected",
         connected: true,
+        lead_id: s?.lead_id ?? null,
+        lead_name: s?.lead_name ?? null,
+        lead_phone: s?.lead_phone ?? s?.to_number ?? null,
+        session_id: s?.session_id ?? null,
         note: "dry stub — host session_disposition / DATAVERSE_LIVE for CRM write",
       };
     } else if (action === "disposition_fail_next" && callId) {
       markCallNoConnect(callId, "failed");
       entry.session = sessionPublicFields(callId);
+      const s = entry.session as Record<string, string | boolean | null> | null;
       entry.crm_disposition = {
         ok: true,
         dry_run: true,
         disposition: "failed",
         connected: false,
-        note: "dry stub — CRM note anyway on no-connect",
+        lead_id: s?.lead_id ?? null,
+        lead_name: s?.lead_name ?? null,
+        lead_phone: s?.lead_phone ?? s?.to_number ?? null,
+        session_id: s?.session_id ?? null,
+        note: "dry stub — CRM note anyway on no-connect (lead identity attached)",
       };
     } else if (action === "hangup_next" && callId) {
       const prior = sessionPublicFields(callId);
       if (prior && !prior.connected) {
         markCallNoConnect(callId, "no_answer");
+        const s = sessionPublicFields(callId);
         entry.crm_disposition = {
           ok: true,
           dry_run: true,
           disposition: "no_answer",
           connected: false,
-          note: "dry stub — hangup without connect; CRM note anyway",
+          lead_id: s?.lead_id ?? prior.lead_id ?? null,
+          lead_name: s?.lead_name ?? prior.lead_name ?? null,
+          lead_phone: s?.lead_phone ?? prior.lead_phone ?? prior.to_number ?? null,
+          session_id: s?.session_id ?? prior.session_id ?? null,
+          note: "dry stub — hangup without connect; CRM note with lead identity",
         };
       }
       entry.session = sessionPublicFields(callId);
@@ -339,19 +358,36 @@ export async function placeCall(
     lead_id?: string;
     lead_name?: string;
     lead_phone?: string;
+    company?: string;
     session_id?: string;
+    /** Default true — Fono/Teams pre-dial context before CreateCall. */
+    send_pre_dial?: boolean;
     /** Ignored for live — server callback URI only (no open redirect). */
     callback_uri?: string;
   },
 ): Promise<PlaceCallResult> {
   const toE164 = (to || "").trim();
   const live = isAcsLive();
+  const phone = opts?.lead_phone || toE164 || null;
   const baseDetail = {
     lead_id: opts?.lead_id ?? null,
     lead_name: opts?.lead_name ?? null,
-    lead_phone: opts?.lead_phone ?? (toE164 || null),
+    lead_phone: phone,
     session_id: opts?.session_id ?? null,
   };
+  const wantPreDial = opts?.send_pre_dial !== false;
+
+  async function maybePreDial(callId?: string | null): Promise<PreDialResult | null> {
+    if (!wantPreDial) return null;
+    return sendPreDialContext({
+      lead_id: opts?.lead_id,
+      lead_name: opts?.lead_name,
+      lead_phone: phone,
+      company: opts?.company,
+      session_id: opts?.session_id,
+      call_id: callId ?? null,
+    });
+  }
 
   if (!toE164) {
     return {
@@ -364,9 +400,10 @@ export async function placeCall(
     };
   }
 
-  // Dry path — no staff PII in responses.
+  // Dry path — no staff PII in responses; pre-dial dry stub + session registry.
   if (!live) {
     const cid = fakeCallId();
+    const preDial = await maybePreDial(cid);
     registerCallSession(cid, {
       lead_id: opts?.lead_id,
       lead_name: opts?.lead_name,
@@ -382,6 +419,8 @@ export async function placeCall(
       to: toE164,
       provider: "teams_acs",
       placement_mode: "hardwired_server",
+      pre_dial: preDial,
+      session: sessionPublicFields(cid),
       detail: {
         ...baseDetail,
         note:
@@ -389,6 +428,7 @@ export async function placeCall(
         would_bridge: "AddParticipant after CallConnected when live gates on",
         callback_uri_configured: Boolean(callbackUri()),
         session: sessionPublicFields(cid),
+        pre_dial_stub_id: preDial?.stub_id ?? null,
       },
     };
   }
@@ -481,6 +521,7 @@ export async function placeCall(
       },
     );
     const cid = props.callConnectionProperties?.callConnectionId ?? "";
+    const preDial = await maybePreDial(cid || null);
     if (cid) {
       registerCallSession(cid, {
         lead_id: opts?.lead_id,
@@ -498,12 +539,15 @@ export async function placeCall(
       to: toE164,
       provider: "teams_acs",
       placement_mode: "hardwired_server",
+      pre_dial: preDial,
+      session: cid ? sessionPublicFields(cid) : null,
       detail: {
         ...baseDetail,
         callback_host: new URL(cb).host,
         sdk: "@azure/communication-call-automation",
         note: "live CreateCall accepted — wait for /acs/events",
         session: cid ? sessionPublicFields(cid) : null,
+        pre_dial_stub_id: preDial?.stub_id ?? null,
       },
     };
   } catch (exc) {

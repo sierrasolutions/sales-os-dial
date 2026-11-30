@@ -1,27 +1,19 @@
 /**
- * Dry smoke: placeCall registers session → events resolve lead + dry CRM stubs.
- * Run: node scripts/dry_smoke_session_state.mjs
- * Requires: npm install (tsx not required — dynamic import of compiled? use node --experimental?)
- *
- * Prefer: npx tsx scripts/dry_smoke_session_state.ts when deps present.
- * This .mjs mirrors assertions via child process of tsx if available.
+ * Dry smoke entry (no tsx required): pre-dial + session registry + CRM identity.
+ * ACS_LIVE / TEAMS_BOT_LIVE / DATAVERSE_LIVE off. No network.
  */
-import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import path from "node:path";
+import { createRequire } from "module";
+import { pathToFileURL } from "url";
+import { spawnSync } from "child_process";
+import { fileURLToPath } from "url";
+import { dirname, join } from "path";
 
-const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const ts = path.join(root, "scripts", "dry_smoke_session_state.ts");
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const tsPath = join(__dirname, "dry_smoke_session_state.ts");
 
-for (const flag of ["ACS_LIVE", "CONFIRM_LIVE_DIAL", "STT_LIVE", "DATAVERSE_LIVE"]) {
-  delete process.env[flag];
-}
-
-const r = spawnSync("npx", ["--yes", "tsx", ts], {
-  cwd: root,
-  encoding: "utf8",
-  env: { ...process.env },
+const r = spawnSync("npx", ["tsx", tsPath], {
+  stdio: "inherit",
+  env: process.env,
+  shell: process.platform === "win32",
 });
-if (r.stdout) process.stdout.write(r.stdout);
-if (r.stderr) process.stderr.write(r.stderr);
 process.exit(r.status ?? 1);

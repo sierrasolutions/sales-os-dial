@@ -27,7 +27,9 @@ export async function POST(req: Request) {
     lead_id?: string;
     lead_name?: string;
     lead_phone?: string;
+    company?: string;
     session_id?: string;
+    send_pre_dial?: boolean;
   } = {};
   try {
     body = (await req.json()) as typeof body;
@@ -43,7 +45,9 @@ export async function POST(req: Request) {
     lead_id: body.lead_id,
     lead_name: body.lead_name,
     lead_phone: body.lead_phone,
+    company: body.company,
     session_id: body.session_id,
+    send_pre_dial: body.send_pre_dial,
   });
 
   const status = result.ok ? 200 : result.error === "missing_to" ? 400 : 422;
