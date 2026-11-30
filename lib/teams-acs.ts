@@ -7,6 +7,12 @@
 
 import { randomUUID } from "crypto";
 import {
+  markCallConnected,
+  markCallNoConnect,
+  registerCallSession,
+  sessionPublicFields,
+} from "./call-session-store";
+import {
   anthonyObjectId,
   anthonyUpn,
   acsImmutableId,
@@ -252,6 +258,45 @@ export async function handleAcsEvents(
       event_type: eventType || null,
       call_id: callId,
     };
+    const session = sessionPublicFields(callId);
+    if (session) entry.session = session;
+
+    if (action === "bridge_anthony" && callId) {
+      markCallConnected(callId);
+      entry.session = sessionPublicFields(callId);
+      // Dry CRM disposition stub (host owns real Dataverse writes).
+      entry.crm_disposition = {
+        ok: true,
+        dry_run: true,
+        disposition: "connected",
+        connected: true,
+        note: "dry stub — host session_disposition / DATAVERSE_LIVE for CRM write",
+      };
+    } else if (action === "disposition_fail_next" && callId) {
+      markCallNoConnect(callId, "failed");
+      entry.session = sessionPublicFields(callId);
+      entry.crm_disposition = {
+        ok: true,
+        dry_run: true,
+        disposition: "failed",
+        connected: false,
+        note: "dry stub — CRM note anyway on no-connect",
+      };
+    } else if (action === "hangup_next" && callId) {
+      const prior = sessionPublicFields(callId);
+      if (prior && !prior.connected) {
+        markCallNoConnect(callId, "no_answer");
+        entry.crm_disposition = {
+          ok: true,
+          dry_run: true,
+          disposition: "no_answer",
+          connected: false,
+          note: "dry stub — hangup without connect; CRM note anyway",
+        };
+      }
+      entry.session = sessionPublicFields(callId);
+    }
+
     // Paid bridge only when ACS_LIVE + CONFIRM_LIVE_DIAL and execute requested.
     if (execute && live && action === "bridge_anthony" && callId) {
       entry.bridge_result = await bridgeAnthony(callId);
@@ -274,10 +319,16 @@ export async function handleAcsEvents(
     provider: "teams_acs",
     dry_run: !live,
     hint:
-      "CallConnected→bridge_anthony; CallDisconnected→hangup_next; CreateCallFailed→disposition_fail_next",
+      "CallConnected→bridge_anthony + dry CRM connected; CallDisconnected→hangup_next; CreateCallFailed→disposition_fail_next + dry CRM no-connect",
   };
   if ("bridge_result" in (primary ?? {})) {
     body.bridge_result = primary!.bridge_result;
+  }
+  if ("session" in (primary ?? {})) {
+    body.session = primary!.session;
+  }
+  if ("crm_disposition" in (primary ?? {})) {
+    body.crm_disposition = primary!.crm_disposition;
   }
   return body;
 }
@@ -286,6 +337,8 @@ export async function placeCall(
   to: string,
   opts?: {
     lead_id?: string;
+    lead_name?: string;
+    lead_phone?: string;
     session_id?: string;
     /** Ignored for live — server callback URI only (no open redirect). */
     callback_uri?: string;
@@ -295,6 +348,8 @@ export async function placeCall(
   const live = isAcsLive();
   const baseDetail = {
     lead_id: opts?.lead_id ?? null,
+    lead_name: opts?.lead_name ?? null,
+    lead_phone: opts?.lead_phone ?? (toE164 || null),
     session_id: opts?.session_id ?? null,
   };
 
@@ -312,6 +367,13 @@ export async function placeCall(
   // Dry path — no staff PII in responses.
   if (!live) {
     const cid = fakeCallId();
+    registerCallSession(cid, {
+      lead_id: opts?.lead_id,
+      lead_name: opts?.lead_name,
+      lead_phone: opts?.lead_phone || toE164,
+      session_id: opts?.session_id,
+      to_number: toE164,
+    });
     return {
       ok: true,
       dry_run: true,
@@ -323,9 +385,10 @@ export async function placeCall(
       detail: {
         ...baseDetail,
         note:
-          "dry — no ACS/Graph HTTP; fake call id only; staff identifiers omitted",
+          "dry — no ACS/Graph HTTP; fake call id only; staff identifiers omitted; session registered for events",
         would_bridge: "AddParticipant after CallConnected when live gates on",
         callback_uri_configured: Boolean(callbackUri()),
+        session: sessionPublicFields(cid),
       },
     };
   }
@@ -418,6 +481,15 @@ export async function placeCall(
       },
     );
     const cid = props.callConnectionProperties?.callConnectionId ?? "";
+    if (cid) {
+      registerCallSession(cid, {
+        lead_id: opts?.lead_id,
+        lead_name: opts?.lead_name,
+        lead_phone: opts?.lead_phone || toE164,
+        session_id: opts?.session_id,
+        to_number: toE164,
+      });
+    }
     return {
       ok: true,
       dry_run: false,
@@ -431,6 +503,7 @@ export async function placeCall(
         callback_host: new URL(cb).host,
         sdk: "@azure/communication-call-automation",
         note: "live CreateCall accepted — wait for /acs/events",
+        session: cid ? sessionPublicFields(cid) : null,
       },
     };
   } catch (exc) {
